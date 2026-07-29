@@ -2193,6 +2193,68 @@ app.get('/api/admin/payments', async (req, res) => {
 });
 
 // ---- Get all users (admin) ----
+// ---- One user's referral detail (admin) ----
+// Who they invited, how many actually invested, and the total volume that
+// downline brought in. Lets you see at a glance whether an account is a genuine
+// promoter or is stacking self-referrals.
+app.get('/api/admin/user/:id/referrals', async (req, res) => {
+  try {
+    const { adminKey } = req.query;
+    if (adminKey !== process.env.ADMIN_KEY)
+      return res.status(403).json({ error: 'Forbidden' });
+
+    const meRow = await pool.query('SELECT referral_code FROM users WHERE id = $1', [req.params.id]);
+    if (!meRow.rows.length) return res.status(404).json({ error: 'User not found' });
+    const code = meRow.rows[0].referral_code;
+
+    // everyone who signed up under this code
+    const invitees = await pool.query(
+      `SELECT u.id, u.name, u.email, u.created_at, u.signup_ip, u.device_id,
+              COALESCE((SELECT SUM(p.amount) FROM packages p
+                         WHERE p.user_id = u.id AND p.is_test = FALSE), 0) AS invested,
+              COALESCE((SELECT COUNT(*) FROM packages p
+                         WHERE p.user_id = u.id AND p.is_test = FALSE), 0) AS pkgs
+         FROM users u
+        WHERE u.referred_by = $1
+        ORDER BY u.created_at DESC`,
+      [code]
+    );
+
+    // commission this referrer has earned from that downline
+    const earned = await pool.query(
+      'SELECT COALESCE(SUM(commission),0) AS s FROM referral_earnings WHERE referrer_id = $1',
+      [req.params.id]
+    );
+
+    const rows = invitees.rows.map(r => ({
+      id: r.id,
+      name: r.name,
+      email: r.email,
+      createdAt: r.created_at,
+      invested: Number(r.invested),
+      packages: Number(r.pkgs),
+      hasInvested: Number(r.invested) > 0,
+      signupIp: r.signup_ip,
+      deviceId: r.device_id,
+    }));
+
+    const totalVolume = rows.reduce((a, r) => a + r.invested, 0);
+    const investedCount = rows.filter(r => r.hasInvested).length;
+
+    res.json({
+      referralCode: code,
+      invitedCount: rows.length,
+      investedCount,
+      totalVolume,
+      commissionEarned: Number(earned.rows[0].s || 0),
+      invitees: rows,
+    });
+  } catch (e) {
+    console.error('admin referral detail failed:', e);
+    res.status(500).json({ error: 'Server error: ' + (e.message || e) });
+  }
+});
+
 app.get('/api/admin/users', async (req, res) => {
   try {
     const { adminKey } = req.query;
