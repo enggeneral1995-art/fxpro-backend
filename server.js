@@ -211,6 +211,9 @@ async function initDb() {
   // Existing packages keep earning - suspending is not confiscation. If you
   // need to stop a package too, delete it explicitly.
   await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended BOOLEAN DEFAULT FALSE;`);
+  // Per-user switch: when TRUE, this account withdraws without the email code step.
+  // Off by default; only the admin can turn it on for a trusted account.
+  await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS skip_withdraw_code BOOLEAN DEFAULT FALSE;`);
   await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended_reason TEXT;`);
   await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMPTZ;`);
 
@@ -502,6 +505,7 @@ async function getUserWithPackages(userId) {
     email: user.email,
     phone: user.phone,
     suspended: !!user.suspended,
+    skipWithdrawCode: !!user.skip_withdraw_code,
     suspendedReason: user.suspended_reason,
     signupIp: user.signup_ip,
     signupCountry: user.signup_country,
@@ -1779,12 +1783,43 @@ app.post('/api/withdraw', auth, async (req, res) => {
     if (new Date().getUTCDay() !== 4)
       return res.status(400).json({ error: 'Withdrawals are only available on Thursdays (UTC).' });
 
-    const u = await pool.query('SELECT email, name, balance FROM users WHERE id = $1', [req.userId]);
+    const u = await pool.query('SELECT email, name, balance, skip_withdraw_code FROM users WHERE id = $1', [req.userId]);
     if (!u.rows.length) return res.status(404).json({ error: 'User not found' });
 
     const balance = Number(u.rows[0].balance);
     if (amt > balance)
       return res.status(400).json({ error: 'Amount exceeds your available balance' });
+
+    // ---- trusted account: create the withdrawal directly, no email code ----
+    if (u.rows[0].skip_withdraw_code === true) {
+      const wid = makeId('WD');
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const ur = await client.query('SELECT balance FROM users WHERE id = $1 FOR UPDATE', [req.userId]);
+        if (amt > Number(ur.rows[0].balance)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ error: 'Amount exceeds your available balance' });
+        }
+        await client.query('UPDATE users SET balance = balance - $1 WHERE id = $2', [amt, req.userId]);
+        await client.query(
+          `INSERT INTO withdrawals (id, user_id, amount, address, status)
+           VALUES ($1,$2,$3,$4,'pending')`,
+          [wid, req.userId, amt, String(address).trim()]
+        );
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+      console.log(`Withdrawal ${wid} created without code (trusted account ${req.userId}, $${amt})`);
+      return res.json({
+        message: 'Your withdrawal has been submitted. Please allow up to 48 hours for it to be processed.',
+        id: wid,
+      });
+    }
 
     // one pending request at a time
     await pool.query('DELETE FROM withdraw_codes WHERE user_id = $1', [req.userId]);
@@ -2165,6 +2200,36 @@ app.post('/api/admin/user/email', async (req, res) => {
     res.json({ message: 'Email updated', user: r.rows[0] });
   } catch (e) {
     console.error('email update failed:', e);
+    res.status(500).json({ error: 'Server error: ' + (e.message || e) });
+  }
+});
+
+// ---- Toggle email-code requirement on withdrawals (admin) ----
+// When skip = true, this account withdraws without the email confirmation code.
+// Use only for accounts you fully trust; the code is an anti-theft protection.
+app.post('/api/admin/user/withdraw-code', async (req, res) => {
+  try {
+    const { adminKey, userId, skip } = req.body;
+    if (adminKey !== process.env.ADMIN_KEY)
+      return res.status(403).json({ error: 'Forbidden' });
+    if (!userId) return res.status(400).json({ error: 'userId is required' });
+
+    const on = skip === true;
+    const r = await pool.query(
+      'UPDATE users SET skip_withdraw_code = $1 WHERE id = $2 RETURNING id, email, skip_withdraw_code',
+      [on, userId]
+    );
+    if (!r.rows.length) return res.status(404).json({ error: 'User not found' });
+
+    console.log(`ADMIN set skip_withdraw_code=${on} for ${r.rows[0].email}`);
+    res.json({
+      message: on
+        ? 'This account can now withdraw without the email code.'
+        : 'This account will need the email code again.',
+      user: { id: r.rows[0].id, skipWithdrawCode: r.rows[0].skip_withdraw_code },
+    });
+  } catch (e) {
+    console.error('withdraw-code toggle failed:', e);
     res.status(500).json({ error: 'Server error: ' + (e.message || e) });
   }
 });
