@@ -1406,6 +1406,15 @@ app.post('/api/payment/webhook', async (req, res) => {
       [isFinite(actuallyPaid) ? actuallyPaid : null, order_id]
     ).catch(() => {});
 
+    // NOWPayments statuses that mean money short-arrived or reversed. None of
+    // these may ever activate a package, whatever the amounts say.
+    const badStatus = ['partially_paid', 'failed', 'refunded', 'expired'].includes(payment_status);
+    if (badStatus) {
+      await pool.query('UPDATE payments SET status = $1 WHERE id = $2', [payment_status, order_id]).catch(() => {});
+      console.warn(`BLOCKED order ${order_id}: status=${payment_status}`);
+      return res.json({ ok: true, blocked: payment_status });
+    }
+
     if (payment_status === 'finished' || payment_status === 'confirmed') {
       const client = await pool.connect();
       try {
@@ -1418,29 +1427,33 @@ app.post('/api/payment/webhook', async (req, res) => {
           const expected = isFinite(expectedPay) ? expectedPay
                           : Number(pay.pay_amount);        // what we asked for, in USDT
 
-          // ---- underpayment guard ----
-          // 1% tolerance absorbs rounding and tiny network differences only.
-          let underpaid = false;
-          let reason = '';
+          // ---- underpayment guard: verify BY DEFAULT the payment is bad ----
+          // The package activates ONLY if we can positively confirm enough
+          // arrived. Any missing/ambiguous field leaves verified=false = blocked.
+          let verified = false;
+          let reason = 'amount could not be verified';
 
-          if (isFinite(actuallyPaid) && isFinite(expected) && expected > 0) {
-            if (actuallyPaid < expected * 0.99) {
-              underpaid = true;
-              reason = `sent ${actuallyPaid} of ${expected} USDT`;
+          if (isFinite(actuallyPaid) && actuallyPaid > 0) {
+            if (isFinite(expected) && expected > 0) {
+              // primary check: USDT actually received vs USDT we asked for
+              if (actuallyPaid >= expected * 0.99) {
+                verified = true;
+              } else {
+                reason = `sent ${actuallyPaid} of ${expected} USDT`;
+              }
+            } else if (isFinite(ipnPrice) && ipnPrice > 0) {
+              // fallback: the provider's USD price vs what we invoiced
+              if (ipnPrice >= ordered * 0.99 && actuallyPaid >= ipnPrice * 0.99) {
+                verified = true;
+              } else {
+                reason = `price ${ipnPrice} / paid ${actuallyPaid} below ordered ${ordered}`;
+              }
             }
-          }
-          // second check against the USD price, in case pay_amount is missing
-          if (!underpaid && isFinite(ipnPrice) && ipnPrice > 0 && ipnPrice < ordered * 0.99) {
-            underpaid = true;
-            reason = `price_amount ${ipnPrice} below ordered ${ordered}`;
-          }
-          // if we cannot verify the amount at all, do NOT activate
-          if (!isFinite(actuallyPaid) && !isFinite(ipnPrice)) {
-            underpaid = true;
-            reason = 'no amount reported by the payment provider';
+          } else {
+            reason = `actually_paid is ${req.body.actually_paid}`;
           }
 
-          if (underpaid) {
+          if (!verified) {
             await client.query(
               'UPDATE payments SET status = $1 WHERE id = $2',
               ['underpaid', order_id]
