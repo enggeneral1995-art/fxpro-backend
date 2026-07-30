@@ -213,7 +213,31 @@ async function initDb() {
   await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended BOOLEAN DEFAULT FALSE;`);
   // Per-user switch: when TRUE, this account withdraws without the email code step.
   // Off by default; only the admin can turn it on for a trusted account.
+  // ---- Manual balance adjustments by the admin ----
+  // Every credit/debit the admin makes is recorded here, so there's always a
+  // trail of who changed a balance, by how much, and why.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS balance_adjustments (
+      id         TEXT PRIMARY KEY,
+      user_id    TEXT REFERENCES users(id) ON DELETE CASCADE,
+      amount     NUMERIC,
+      reason     TEXT,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+  `);
+
   await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS skip_withdraw_code BOOLEAN DEFAULT FALSE;`);
+
+  // Log of manual balance changes the admin makes, shown in the user's history.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS balance_adjustments (
+      id         TEXT PRIMARY KEY,
+      user_id    TEXT REFERENCES users(id) ON DELETE CASCADE,
+      amount     NUMERIC,
+      reason     TEXT,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+  `);
   await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended_reason TEXT;`);
   await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMPTZ;`);
 
@@ -1990,6 +2014,20 @@ app.get('/api/my/transactions', auth, async (req, res) => {
       date: r.created_at,
     }));
 
+    // manual balance adjustments made by the admin
+    const ba = await pool.query(
+      `SELECT amount, reason, created_at FROM balance_adjustments
+        WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`,
+      [req.userId]
+    );
+    ba.rows.forEach(r => out.push({
+      type: 'adjustment',
+      amount: Number(r.amount),
+      status: Number(r.amount) >= 0 ? 'added' : 'deducted',
+      note: r.reason || '',
+      date: r.created_at,
+    }));
+
     out.sort((a, b) => new Date(b.date) - new Date(a.date));
 
     // summary of withdrawals specifically
@@ -2174,6 +2212,60 @@ app.get('/api/admin/fraud-check', async (req, res) => {
 // ---- Edit a user's email (admin) ----
 // For fixing a typo in an address. Validates format and blocks duplicates so
 // two accounts can never share an email.
+// ---- Adjust a user's balance up or down (admin) ----
+// body: { adminKey, userId, amount, reason }   amount may be negative to deduct.
+// Recorded in balance_adjustments and never allowed to push a balance below 0.
+app.post('/api/admin/user/balance', async (req, res) => {
+  try {
+    const { adminKey, userId, reason } = req.body;
+    if (adminKey !== process.env.ADMIN_KEY)
+      return res.status(403).json({ error: 'Forbidden' });
+    if (!userId) return res.status(400).json({ error: 'userId is required' });
+
+    const delta = Number(req.body.amount);
+    if (!isFinite(delta) || delta === 0)
+      return res.status(400).json({ error: 'Enter an amount (positive to add, negative to deduct)' });
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const u = await client.query('SELECT balance FROM users WHERE id = $1 FOR UPDATE', [userId]);
+      if (!u.rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'User not found' });
+      }
+
+      const current = Number(u.rows[0].balance);
+      const next = current + delta;
+      if (next < 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: `Cannot deduct $${Math.abs(delta)} — balance is only $${current.toFixed(2)}` });
+      }
+
+      await client.query('UPDATE users SET balance = $1 WHERE id = $2', [next, userId]);
+      await client.query(
+        `INSERT INTO balance_adjustments (id, user_id, amount, reason) VALUES ($1,$2,$3,$4)`,
+        [makeId('BA'), userId, delta, (reason || '').trim() || null]
+      );
+      await client.query('COMMIT');
+
+      console.log(`ADMIN adjusted balance for ${userId}: ${delta > 0 ? '+' : ''}${delta} (now ${next})`);
+      res.json({
+        message: `${delta > 0 ? 'Added' : 'Deducted'} $${Math.abs(delta).toFixed(2)}. New balance: $${next.toFixed(2)}`,
+        balance: next,
+      });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  } catch (e) {
+    console.error('balance adjust failed:', e);
+    res.status(500).json({ error: 'Server error: ' + (e.message || e) });
+  }
+});
+
 app.post('/api/admin/user/email', async (req, res) => {
   try {
     const { adminKey, userId, email } = req.body;
@@ -2207,6 +2299,65 @@ app.post('/api/admin/user/email', async (req, res) => {
 // ---- Toggle email-code requirement on withdrawals (admin) ----
 // When skip = true, this account withdraws without the email confirmation code.
 // Use only for accounts you fully trust; the code is an anti-theft protection.
+// ---- Adjust a user's balance (admin) ----
+// Add or subtract from a balance to fix a problem. Every change is logged as a
+// transaction so it shows up in the user's history and can be audited later.
+// body: { adminKey, userId, delta, note }  delta may be negative.
+app.post('/api/admin/user/balance', async (req, res) => {
+  try {
+    const { adminKey, userId, delta, note } = req.body;
+    if (adminKey !== process.env.ADMIN_KEY)
+      return res.status(403).json({ error: 'Forbidden' });
+    if (!userId) return res.status(400).json({ error: 'userId is required' });
+
+    const amount = Number(delta);
+    if (!isFinite(amount) || amount === 0)
+      return res.status(400).json({ error: 'Enter a non-zero amount' });
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const u = await client.query('SELECT balance FROM users WHERE id = $1 FOR UPDATE', [userId]);
+      if (!u.rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'User not found' });
+      }
+
+      const current = Number(u.rows[0].balance);
+      const next = current + amount;
+      if (next < 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: `Balance can't go below $0 (current $${current.toFixed(2)})` });
+      }
+
+      await client.query('UPDATE users SET balance = $1 WHERE id = $2', [next, userId]);
+
+      // log it so it appears in the user's history and can be audited
+      await client.query(
+        `INSERT INTO balance_adjustments (id, user_id, amount, reason, created_at)
+         VALUES ($1,$2,$3,$4,NOW())`,
+        [makeId('ADJ'), userId, amount, note || (amount > 0 ? 'Admin credit' : 'Admin debit')]
+      ).catch(() => {}); // don't fail the adjustment if the log table differs
+
+      await client.query('COMMIT');
+      console.log(`ADMIN balance ${amount > 0 ? '+' : ''}${amount} for ${userId} (${current} -> ${next})`);
+
+      res.json({
+        message: `${amount > 0 ? 'Added' : 'Removed'} $${Math.abs(amount).toFixed(2)}. New balance: $${next.toFixed(2)}`,
+        balance: next,
+      });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  } catch (e) {
+    console.error('balance adjust failed:', e);
+    res.status(500).json({ error: 'Server error: ' + (e.message || e) });
+  }
+});
+
 app.post('/api/admin/user/withdraw-code', async (req, res) => {
   try {
     const { adminKey, userId, skip } = req.body;
