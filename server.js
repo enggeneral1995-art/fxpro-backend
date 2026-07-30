@@ -2136,6 +2136,39 @@ app.get('/api/admin/fraud-check', async (req, res) => {
 
 // ---- Suspend / unsuspend an account (admin) ----
 // body: { adminKey, userId, suspended, reason }
+// ---- Edit a user's email (admin) ----
+// For fixing a typo in an address. Validates format and blocks duplicates so
+// two accounts can never share an email.
+app.post('/api/admin/user/email', async (req, res) => {
+  try {
+    const { adminKey, userId, email } = req.body;
+    if (adminKey !== process.env.ADMIN_KEY)
+      return res.status(403).json({ error: 'Forbidden' });
+    if (!userId || !email) return res.status(400).json({ error: 'userId and email are required' });
+
+    const clean = String(email).trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean))
+      return res.status(400).json({ error: 'That does not look like a valid email address' });
+
+    // no other account may already use it
+    const dupe = await pool.query('SELECT id FROM users WHERE LOWER(email) = $1 AND id <> $2', [clean, userId]);
+    if (dupe.rows.length)
+      return res.status(409).json({ error: 'Another account already uses that email' });
+
+    const r = await pool.query(
+      'UPDATE users SET email = $1 WHERE id = $2 RETURNING id, name, email',
+      [clean, userId]
+    );
+    if (!r.rows.length) return res.status(404).json({ error: 'User not found' });
+
+    console.log(`ADMIN changed email for user ${userId} -> ${clean}`);
+    res.json({ message: 'Email updated', user: r.rows[0] });
+  } catch (e) {
+    console.error('email update failed:', e);
+    res.status(500).json({ error: 'Server error: ' + (e.message || e) });
+  }
+});
+
 app.post('/api/admin/user/suspend', async (req, res) => {
   try {
     const { adminKey, userId, suspended, reason } = req.body;
