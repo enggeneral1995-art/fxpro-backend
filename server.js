@@ -275,6 +275,11 @@ async function initDb() {
   // Marks packages created by the admin for testing, so they can be told apart
   // from real, paid packages and kept out of the public leaderboard.
   await pool.query(`ALTER TABLE packages ADD COLUMN IF NOT EXISTS is_test BOOLEAN DEFAULT FALSE;`);
+  // Ties a package to the payment order that created it. The unique index makes
+  // it impossible for the same order to ever create two packages, even if
+  // NOWPayments sends its confirmed + finished webhooks at the same instant.
+  await pool.query(`ALTER TABLE packages ADD COLUMN IF NOT EXISTS order_id TEXT;`);
+  await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_packages_order ON packages(order_id) WHERE order_id IS NOT NULL;`);
 
   // Backfill duration_days for old rows that were created before durations existed
   await pool.query(`
@@ -654,15 +659,15 @@ async function payReferral(client, referredUserId, depositAmount) {
 }
 
 // ---- Create a package row (shared by /api/invest and the payment webhook) ----
-async function createPackage(client, userId, amount, isTest = false) {
+async function createPackage(client, userId, amount, isTest = false, orderId = null) {
   const pkgId = makeId('PK');
   const dur = durationFor(amount);
   const r = await client.query(
     `INSERT INTO packages
-       (id, user_id, amount, daily_profit, total_profit, active, duration_days, days_left, expires_at, is_test)
-     VALUES ($1,$2,$3,0,0,TRUE,$4::int,$4::int, NOW() + ($4::int * INTERVAL '1 day'), $5)
+       (id, user_id, amount, daily_profit, total_profit, active, duration_days, days_left, expires_at, is_test, order_id)
+     VALUES ($1,$2,$3,0,0,TRUE,$4::int,$4::int, NOW() + ($4::int * INTERVAL '1 day'), $5, $6)
      RETURNING *`,
-    [pkgId, userId, amount, dur, isTest]
+    [pkgId, userId, amount, dur, isTest, orderId]
   );
   return shapePackage(r.rows[0]);
 }
@@ -1491,8 +1496,20 @@ app.post('/api/payment/webhook', async (req, res) => {
             return res.json({ ok: true, blocked: 'underpaid' });
           }
 
+          // Belt and braces against duplicate webhooks: if a package already
+          // exists for this order, do not create a second one.
+          const already = await client.query(
+            'SELECT id FROM packages WHERE order_id = $1 LIMIT 1', [order_id]
+          );
+          if (already.rows.length) {
+            await client.query('UPDATE payments SET status = $1 WHERE id = $2', ['finished', order_id]);
+            await client.query('COMMIT');
+            console.warn(`SKIPPED duplicate webhook for order ${order_id} (package already exists)`);
+            return res.json({ ok: true, duplicate: true });
+          }
+
           // amount verified -> activate the package the customer actually paid for
-          const pkg = await createPackage(client, pay.user_id, ordered);
+          const pkg = await createPackage(client, pay.user_id, ordered, false, order_id);
           await client.query('UPDATE payments SET status = $1 WHERE id = $2', ['finished', order_id]);
           await payReferral(client, pay.user_id, ordered);
           console.log(
