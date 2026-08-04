@@ -32,6 +32,9 @@ const MAIL_FROM = 'FX Pro Investment <noreply@fxproinvestment.com>';
 // The invitee is paid exactly the same rate as anyone else - nothing is taken
 // from them. This is the same shape as a forex introducing-broker rebate.
 const REFERRAL_DEPOSIT_RATE = 0.10; // 10% one-off on the deposit, paid the moment the package activates
+// Withdrawal fee: the customer requests an amount, we keep this share as a fee,
+// and send the rest. e.g. request $100 at 0.10 -> $10 fee, $90 sent.
+const WITHDRAW_FEE_RATE = 0.10;
 const REFERRAL_PROFIT_SHARE = 0.10; // 10% of each daily profit paid to an invitee
 const REFERRAL_RATE = REFERRAL_DEPOSIT_RATE; // kept for existing code paths
 const REFERRAL_MILESTONES = [
@@ -194,6 +197,14 @@ async function initDb() {
   await pool.query(`ALTER TABLE payments ADD COLUMN IF NOT EXISTS payment_id TEXT;`);
   await pool.query(`ALTER TABLE payments ADD COLUMN IF NOT EXISTS pay_address TEXT;`);
   await pool.query(`ALTER TABLE payments ADD COLUMN IF NOT EXISTS pay_amount TEXT;`);
+  // Which USDT network the deposit/withdrawal uses (erc20 / bep20 / trc20).
+  await pool.query(`ALTER TABLE payments ADD COLUMN IF NOT EXISTS network TEXT DEFAULT 'erc20';`);
+  await pool.query(`ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS network TEXT DEFAULT 'erc20';`);
+  // amount = what the customer requested (deducted from balance in full)
+  // fee    = the 10% we keep;  net_amount = what actually gets sent to them
+  await pool.query(`ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS fee NUMERIC DEFAULT 0;`);
+  await pool.query(`ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS net_amount NUMERIC;`);
+  await pool.query(`ALTER TABLE withdraw_codes ADD COLUMN IF NOT EXISTS network TEXT DEFAULT 'erc20';`).catch(()=>{});
   await pool.query(`ALTER TABLE payments ADD COLUMN IF NOT EXISTS actually_paid NUMERIC;`);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS withdrawals (
@@ -372,6 +383,7 @@ async function initDb() {
       address    TEXT,
       code       TEXT,
       attempts   INTEGER DEFAULT 0,
+      network    TEXT DEFAULT 'erc20',
       expires_at TIMESTAMPTZ,
       created_at TIMESTAMPTZ DEFAULT NOW()
     );
@@ -1335,19 +1347,30 @@ app.post('/api/admin/delete-package', async (req, res) => {
 });
 
 // ---- Create a USDT payment for a package (NOWPayments) ----
+// Supports three USDT networks. TRC20 has the lowest fees, ERC20 the highest.
+const USDT_NETWORKS = {
+  erc20: 'usdterc20',
+  bep20: 'usdtbsc',
+  trc20: 'usdttrc20',
+};
+
 app.post('/api/payment/create', auth, async (req, res) => {
   try {
-    const { amount } = req.body;
+    const { amount, network } = req.body;
     if (!VALID_AMOUNTS.includes(Number(amount)))
       return res.status(400).json({ error: 'Invalid package amount' });
     if (!NOWPAYMENTS_API_KEY)
       return res.status(500).json({ error: 'Payment not configured' });
 
+    // default to ERC20 if an unknown/absent network is sent
+    const netKey = String(network || 'erc20').toLowerCase();
+    const payCurrency = USDT_NETWORKS[netKey] || USDT_NETWORKS.erc20;
+
     const orderId = makeId('ORD');
 
     await pool.query(
-      `INSERT INTO payments (id, user_id, amount, status) VALUES ($1,$2,$3,'waiting')`,
-      [orderId, req.userId, amount]
+      `INSERT INTO payments (id, user_id, amount, status, network) VALUES ($1,$2,$3,'waiting',$4)`,
+      [orderId, req.userId, amount, netKey]
     );
 
     const npRes = await fetch('https://api.nowpayments.io/v1/payment', {
@@ -1359,7 +1382,7 @@ app.post('/api/payment/create', auth, async (req, res) => {
       body: JSON.stringify({
         price_amount: amount,
         price_currency: 'usd',
-        pay_currency: 'usdterc20',
+        pay_currency: payCurrency,
         order_id: orderId,
         order_description: `FX Pro Investment package $${amount} (${durationFor(amount)} days)`,
         ipn_callback_url: `${BACKEND_URL}/api/payment/webhook`,
@@ -1369,7 +1392,7 @@ app.post('/api/payment/create', auth, async (req, res) => {
     const data = await npRes.json();
     if (!npRes.ok || !data.pay_address) {
       console.error('NOWPayments error:', data);
-      return res.status(502).json({ error: 'Could not create payment', details: data });
+      return res.status(502).json({ error: 'Could not create payment on this network. Try another network.', details: data });
     }
 
     await pool.query(
@@ -1383,6 +1406,7 @@ app.post('/api/payment/create', auth, async (req, res) => {
       pay_address: data.pay_address,
       pay_amount: data.pay_amount,
       pay_currency: data.pay_currency,
+      network: netKey,
       price_amount: amount,
       duration_days: durationFor(amount),
     });
@@ -1808,18 +1832,69 @@ app.get('/api/admin/packages', async (req, res) => {
   }
 });
 
+// ---- Buy a package using account balance (Thursdays only) ----
+// Lets a customer reinvest the balance they've earned into a new package,
+// without sending USDT. Available only on Thursdays (UTC). The package amount
+// is deducted from the balance in full.
+app.post('/api/buy-with-balance', auth, async (req, res) => {
+  try {
+    const amount = Number(req.body.amount);
+    if (!VALID_AMOUNTS.includes(amount))
+      return res.status(400).json({ error: 'Please choose a valid package amount' });
+
+    if (new Date().getUTCDay() !== 4)
+      return res.status(400).json({ error: 'Buying with balance is only available on Thursdays (UTC).' });
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const u = await client.query('SELECT balance FROM users WHERE id = $1 FOR UPDATE', [req.userId]);
+      if (!u.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'User not found' }); }
+
+      const balance = Number(u.rows[0].balance);
+      if (amount > balance) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: `Not enough balance. You have $${balance.toFixed(2)}.` });
+      }
+
+      await client.query('UPDATE users SET balance = balance - $1 WHERE id = $2', [amount, req.userId]);
+      const pkg = await createPackage(client, req.userId, amount, false, 'BAL-' + makeId('').slice(0, 10));
+      // log it as an adjustment so it appears in history
+      await client.query(
+        `INSERT INTO balance_adjustments (id, user_id, amount, reason, created_at)
+         VALUES ($1,$2,$3,$4,NOW())`,
+        [makeId('ADJ'), req.userId, -amount, `Bought $${amount} package with balance`]
+      ).catch(() => {});
+      await client.query('COMMIT');
+
+      console.log(`User ${req.userId} bought $${amount} package with balance.`);
+      res.json({ message: `Your $${amount} package is now active.`, package: pkg });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  } catch (e) {
+    console.error('buy-with-balance failed:', e);
+    res.status(500).json({ error: 'Server error: ' + (e.message || e) });
+  }
+});
+
 // ---- Step 1: request a withdrawal -> email a confirmation code ----
 // Nothing is created and no balance moves here. If someone steals a session
 // token they still cannot move money without access to the email inbox.
 app.post('/api/withdraw', auth, async (req, res) => {
   try {
-    const { amount, address } = req.body;
+    const { amount, address, network } = req.body;
     const amt = Number(amount);
+    const net = ['erc20','bep20','trc20'].includes(String(network||'').toLowerCase())
+      ? String(network).toLowerCase() : 'erc20';
 
     if (!amt || amt < 30)
       return res.status(400).json({ error: 'Minimum withdrawal is $30' });
     if (!address || String(address).trim().length < 10)
-      return res.status(400).json({ error: 'Please enter a valid USDT (ERC20) address' });
+      return res.status(400).json({ error: 'Please enter a valid USDT wallet address' });
 
     if (new Date().getUTCDay() !== 4)
       return res.status(400).json({ error: 'Withdrawals are only available on Thursdays (UTC).' });
@@ -1830,6 +1905,10 @@ app.post('/api/withdraw', auth, async (req, res) => {
     const balance = Number(u.rows[0].balance);
     if (amt > balance)
       return res.status(400).json({ error: 'Amount exceeds your available balance' });
+
+    // 10% fee: the full amt leaves the balance, but only netSend is paid out.
+    const feeAmt  = Math.round(amt * WITHDRAW_FEE_RATE * 100) / 100;
+    const netSend = Math.round((amt - feeAmt) * 100) / 100;
 
     // ---- trusted account: create the withdrawal directly, no email code ----
     if (u.rows[0].skip_withdraw_code === true) {
@@ -1844,9 +1923,9 @@ app.post('/api/withdraw', auth, async (req, res) => {
         }
         await client.query('UPDATE users SET balance = balance - $1 WHERE id = $2', [amt, req.userId]);
         await client.query(
-          `INSERT INTO withdrawals (id, user_id, amount, address, status)
-           VALUES ($1,$2,$3,$4,'pending')`,
-          [wid, req.userId, amt, String(address).trim()]
+          `INSERT INTO withdrawals (id, user_id, amount, address, status, network, fee, net_amount)
+           VALUES ($1,$2,$3,$4,'pending',$5,$6,$7)`,
+          [wid, req.userId, amt, String(address).trim(), net, feeAmt, netSend]
         );
         await client.query('COMMIT');
       } catch (err) {
@@ -1855,10 +1934,12 @@ app.post('/api/withdraw', auth, async (req, res) => {
       } finally {
         client.release();
       }
-      console.log(`Withdrawal ${wid} created without code (trusted account ${req.userId}, $${amt})`);
+      console.log(`Withdrawal ${wid} created without code (trusted account ${req.userId}, req $${amt}, fee $${feeAmt}, send $${netSend})`);
       return res.json({
-        message: 'Your withdrawal has been submitted. Please allow up to 48 hours for it to be processed.',
+        message: `Your withdrawal has been submitted. After the 10% fee, $${netSend.toFixed(2)} will be sent. Please allow up to 48 hours.`,
         id: wid,
+        fee: feeAmt,
+        netAmount: netSend,
       });
     }
 
@@ -1870,9 +1951,9 @@ app.post('/api/withdraw', auth, async (req, res) => {
     const expires = new Date(Date.now() + 15 * 60 * 1000);
 
     await pool.query(
-      `INSERT INTO withdraw_codes (id, user_id, amount, address, code, expires_at)
-       VALUES ($1,$2,$3,$4,$5,$6)`,
-      [reqId, req.userId, amt, String(address).trim(), code, expires]
+      `INSERT INTO withdraw_codes (id, user_id, amount, address, code, expires_at, network)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      [reqId, req.userId, amt, String(address).trim(), code, expires, net]
     );
 
     const addr = String(address).trim();
@@ -1944,6 +2025,8 @@ app.post('/api/withdraw/confirm', auth, async (req, res) => {
 
     const amt = Number(wc.amount);
     const wid = makeId('WD');
+    const feeAmt  = Math.round(amt * WITHDRAW_FEE_RATE * 100) / 100;
+    const netSend = Math.round((amt - feeAmt) * 100) / 100;
 
     const client = await pool.connect();
     try {
@@ -1959,9 +2042,9 @@ app.post('/api/withdraw/confirm', auth, async (req, res) => {
 
       await client.query('UPDATE users SET balance = balance - $1 WHERE id = $2', [amt, req.userId]);
       await client.query(
-        `INSERT INTO withdrawals (id, user_id, amount, address, status)
-         VALUES ($1,$2,$3,$4,'pending')`,
-        [wid, req.userId, amt, wc.address]
+        `INSERT INTO withdrawals (id, user_id, amount, address, status, network, fee, net_amount)
+         VALUES ($1,$2,$3,$4,'pending',$5,$6,$7)`,
+        [wid, req.userId, amt, wc.address, wc.network || 'erc20', feeAmt, netSend]
       );
       await client.query('DELETE FROM withdraw_codes WHERE id = $1', [requestId]);
       await client.query('COMMIT');
@@ -1972,10 +2055,10 @@ app.post('/api/withdraw/confirm', auth, async (req, res) => {
       client.release();
     }
 
-    console.log(`Withdrawal ${wid} confirmed by email for user ${req.userId} ($${amt})`);
+    console.log(`Withdrawal ${wid} confirmed by email for user ${req.userId} (req $${amt}, fee $${feeAmt}, send $${netSend})`);
 
     res.json({
-      message: 'Your withdrawal has been confirmed. Please allow up to 48 hours for it to be processed.',
+      message: `Your withdrawal has been confirmed. After the 10% fee, $${netSend.toFixed(2)} will be sent. Please allow up to 48 hours.`,
       id: wid,
     });
   } catch (e) {
@@ -2071,7 +2154,7 @@ app.get('/api/admin/withdrawals', async (req, res) => {
       return res.status(403).json({ error: 'Forbidden' });
 
     const r = await pool.query(`
-      SELECT w.id, w.amount, w.address, w.status, w.created_at,
+      SELECT w.id, w.amount, w.address, w.status, w.created_at, w.network, w.fee, w.net_amount,
              u.name AS user_name, u.email AS user_email
       FROM withdrawals w
       LEFT JOIN users u ON u.id = w.user_id
@@ -2080,8 +2163,11 @@ app.get('/api/admin/withdrawals', async (req, res) => {
     res.json(r.rows.map(row => ({
       id: row.id,
       amount: Number(row.amount),
+      fee: row.fee != null ? Number(row.fee) : 0,
+      netAmount: row.net_amount != null ? Number(row.net_amount) : Number(row.amount),
       address: row.address,
       status: row.status,
+      network: row.network || 'erc20',
       createdAt: row.created_at,
       userName: row.user_name,
       userEmail: row.user_email,
@@ -2505,126 +2591,4 @@ app.get('/api/admin/user/:id/referrals', async (req, res) => {
       [req.params.id]
     );
 
-    const rows = invitees.rows.map(r => ({
-      id: r.id,
-      name: r.name,
-      email: r.email,
-      createdAt: r.created_at,
-      invested: Number(r.invested),
-      packages: Number(r.pkgs),
-      hasInvested: Number(r.invested) > 0,
-      signupIp: r.signup_ip,
-      deviceId: r.device_id,
-    }));
-
-    const totalVolume = rows.reduce((a, r) => a + r.invested, 0);
-    const investedCount = rows.filter(r => r.hasInvested).length;
-
-    res.json({
-      referralCode: code,
-      invitedCount: rows.length,
-      investedCount,
-      totalVolume,
-      commissionEarned: Number(earned.rows[0].s || 0),
-      invitees: rows,
-    });
-  } catch (e) {
-    console.error('admin referral detail failed:', e);
-    res.status(500).json({ error: 'Server error: ' + (e.message || e) });
-  }
-});
-
-app.get('/api/admin/users', async (req, res) => {
-  try {
-    const { adminKey } = req.query;
-    if (adminKey !== process.env.ADMIN_KEY)
-      return res.status(403).json({ error: 'Forbidden' });
-
-    await expireDuePackages();
-
-    const users = await pool.query('SELECT id FROM users ORDER BY created_at ASC');
-    const result = [];
-    for (const row of users.rows) {
-      result.push(await getUserWithPackages(row.id));
-    }
-    res.json(result);
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: 'Server error' });
-  }
-});
-
-// ---- Auth middleware ----
-function auth(req, res, next) {
-  const token = req.headers.authorization?.split(' ')[1];
-  if (!token) return res.status(401).json({ error: 'No token' });
-  try {
-    const decoded = jwt.verify(token, JWT_SECRET);
-    req.userId = decoded.id;
-  } catch {
-    return res.status(401).json({ error: 'Invalid token' });
-  }
-
-  // A token issued before the suspension would otherwise still work.
-  pool.query('SELECT suspended FROM users WHERE id = $1', [req.userId])
-    .then(r => {
-      if (!r.rows.length) return res.status(401).json({ error: 'Invalid token' });
-      if (r.rows[0].suspended) {
-        return res.status(403).json({
-          error: 'This account has been suspended. Please contact support.',
-          suspended: true,
-        });
-      }
-      next();
-    })
-    .catch(() => res.status(500).json({ error: 'Server error' }));
-}
-
-// ---- Background jobs ----
-// Everything below runs on its own. Nobody has to remember to click anything.
-//
-// The daily payout is protected by the payout_log primary key, so running this
-// every hour is safe: the first successful run of the day claims the date and
-// every later attempt is a no-op. A missed hour, a restart, or a redeploy
-// cannot cause a double payment or a skipped day.
-function startBackgroundJobs() {
-  const run = async () => {
-    // 1) close out packages that reached their end date
-    try {
-      const n = await expireDuePackages();
-      await syncDaysLeft();
-      if (n) console.log(`[expiry] completed ${n} package(s)`);
-    } catch (e) {
-      console.error('[expiry] failed:', e);
-    }
-
-    // 2) pay today's profit, if it is a trading day and it has not been paid yet
-    try {
-      const r = await runPayout({ position: null, force: false, mode: 'auto' });
-      if (r.skipped && r.reason === 'already_paid_today') {
-        // normal: this is the expected result for 23 of the 24 hourly runs
-      } else if (r.skipped && r.reason === 'weekend') {
-        // normal: markets are closed
-      } else if (!r.skipped) {
-        console.log(`[payout] AUTO paid ${r.packagesPaid} package(s), $${r.totalPaid}`);
-      }
-    } catch (e) {
-      console.error('[payout] failed:', e);
-    }
-  };
-
-  run();
-  setInterval(run, 60 * 60 * 1000); // every hour
-}
-
-// ---- Start server after DB is ready ----
-initDb()
-  .then(() => loadPackageSettings())
-  .then(() => {
-    startBackgroundJobs();
-    app.listen(PORT, () => console.log(`FX Pro server running on port ${PORT}`));
-  })
-  .catch((err) => {
-    console.error('Failed to init database:', err);
-    process.exit(1);
-  });
+    const rows = invitees.rows
