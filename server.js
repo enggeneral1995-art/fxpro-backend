@@ -250,6 +250,19 @@ async function initDb() {
     );
   `);
   await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended_reason TEXT;`);
+
+  // Site-wide announcement banner shown on every customer's dashboard.
+  // A single row (id = 1) holds the current banner; admin edits it.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS announcement (
+      id         INTEGER PRIMARY KEY DEFAULT 1,
+      text       TEXT DEFAULT '',
+      active     BOOLEAN DEFAULT FALSE,
+      style      TEXT DEFAULT 'purple',
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    );
+  `);
+  await pool.query(`INSERT INTO announcement (id) VALUES (1) ON CONFLICT (id) DO NOTHING;`);
   await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMPTZ;`);
 
   await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS signup_ip TEXT;`);
@@ -686,6 +699,43 @@ async function createPackage(client, userId, amount, isTest = false, orderId = n
 
 // ---- Public: package catalogue (rates + durations) ----
 // index.html reads this on load, so whatever the admin saves is what investors see.
+// ---- Announcement banner: public read ----
+app.get('/api/announcement', async (req, res) => {
+  try {
+    const r = await pool.query('SELECT text, active, style FROM announcement WHERE id = 1');
+    if (!r.rows.length) return res.json({ active: false, text: '', style: 'purple' });
+    res.json({
+      active: !!r.rows[0].active,
+      text: r.rows[0].text || '',
+      style: r.rows[0].style || 'purple',
+    });
+  } catch (e) {
+    res.json({ active: false, text: '', style: 'purple' });
+  }
+});
+
+// ---- Announcement banner: admin set ----
+app.post('/api/admin/announcement', async (req, res) => {
+  try {
+    const { adminKey, text, active, style } = req.body;
+    if (adminKey !== process.env.ADMIN_KEY)
+      return res.status(403).json({ error: 'Forbidden' });
+
+    const clean = String(text || '').slice(0, 500);
+    const st = ['purple', 'green', 'gold', 'red'].includes(style) ? style : 'purple';
+
+    await pool.query(
+      `UPDATE announcement SET text = $1, active = $2, style = $3, updated_at = NOW() WHERE id = 1`,
+      [clean, active === true, st]
+    );
+    console.log(`ADMIN announcement ${active ? 'ON' : 'OFF'}: "${clean.slice(0, 60)}"`);
+    res.json({ message: 'Announcement updated', text: clean, active: active === true, style: st });
+  } catch (e) {
+    console.error('announcement set failed:', e);
+    res.status(500).json({ error: 'Server error: ' + (e.message || e) });
+  }
+});
+
 app.get('/api/packages', async (req, res) => {
   try {
     const map = await loadPackageSettings();
