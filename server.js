@@ -1946,8 +1946,9 @@ app.post('/api/withdraw', auth, async (req, res) => {
     if (!address || String(address).trim().length < 10)
       return res.status(400).json({ error: 'Please enter a valid USDT wallet address' });
 
-    if (new Date().getUTCDay() !== 4)
-      return res.status(400).json({ error: 'Withdrawals are only available on Thursdays (UTC).' });
+    const _wday = new Date().getUTCDay(); // 0 = Sunday, 6 = Saturday
+    if (_wday !== 0 && _wday !== 6)
+      return res.status(400).json({ error: 'Withdrawals are only available on Saturdays and Sundays (UTC).' });
 
     const u = await pool.query('SELECT email, name, balance, skip_withdraw_code FROM users WHERE id = $1', [req.userId]);
     if (!u.rows.length) return res.status(404).json({ error: 'User not found' });
